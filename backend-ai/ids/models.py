@@ -244,8 +244,12 @@ class PriceModel:
         present = {i for i in items if i in self._by_cat}
         base = sum(self._by_cat[i]["base_price"] for i in present)
         foot = sum(self._by_cat[i]["footprint"] for i in present)
-        row = [len(present), bhk, self.tiers.index(tier),
-               self.city_mult.get(city, 1.0), self.styles.index(style),
+        tier_idx = self.tiers.index(tier) if tier in self.tiers else (
+            self.tiers.index("Standard") if "Standard" in self.tiers else 0
+        )
+        style_idx = self.styles.index(style) if style in self.styles else 0
+        row = [len(present), bhk, tier_idx,
+               self.city_mult.get(city, 1.0), style_idx,
                foot, base, math.log1p(base)]
         row += [1.0 if r["category"] in present else 0.0 for r in self.catalog_rows]
         return row

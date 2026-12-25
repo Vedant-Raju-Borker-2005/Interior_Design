@@ -139,11 +139,11 @@ class Catalog:
         """Validate colors and style; choose dominant light neutral and accent."""
         if style not in self.styles:
             raise ValueError(f"Unknown style '{style}'. Allowed: {', '.join(self.styles)}")
-        for c in colors:
+        color_list = list(colors) if colors else ["Off White"]
+        for c in color_list:
             if c not in self.KNOWN_COLORS:
                 raise ValueError(f"Unknown colour '{c}'. Allowed: {', '.join(sorted(self.KNOWN_COLORS))}")
 
-        color_list = list(colors)
         # Find dominant neutral
         dominant = next((c for c in color_list if c in self.LIGHT_NEUTRALS), color_list[0])
         remaining = [c for c in color_list if c != dominant]

@@ -80,9 +80,22 @@ def test_solver_does_not_mutate_input(catalog):
 
 # ─────────────────────────────────────────────────────────── catalogue ─────
 def test_tier_resolution_matches_viewer(catalog):
-    assert catalog.resolve_tier("₹3L–₹5L", "Budget") == "Budget"
-    assert catalog.resolve_tier("₹20L+", "Premium") == "Premium"
-    assert catalog.resolve_tier("₹8L–₹12L", "Standard") == "Standard"
+    for b_idx, budget in enumerate(catalog.budgets):
+        b = b_idx / (len(catalog.budgets) - 1)
+        for q_idx, quality in enumerate(catalog.qualities):
+            q = q_idx / 2
+            score = 0.45 * b + 0.55 * q
+            expected = "Budget" if score < 0.33 else "Standard" if score < 0.68 else "Premium"
+            assert catalog.resolve_tier(budget, quality) == expected, (budget, quality)
+
+
+def test_empty_colors_and_unseen_style_or_tier(catalog):
+    p = catalog.assign_palette([], "Modern")
+    assert p.dominant == "Off White"
+
+    pm = PriceModel(CATALOG_ROWS, TIERS, list(STYLE_TAGS), CITY_MULT)
+    x = pm.featurise(["sofa"], 2, "Unseen Style", "Unseen Tier", "Mumbai")
+    assert len(x) == len(pm.feature_names)
 
 
 def test_palette_prefers_light_neutral_as_dominant(catalog):
