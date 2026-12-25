@@ -73,7 +73,8 @@ def render_entitlement(
         .filter(Render.project_id == project_id, Render.tier == "premium")
         .count()
     )
-    credits = project.premium_render_credits or 0
+    remaining = max(0, project.premium_render_credits or 0)
+    credits_total = remaining + used
     return {
         "project_id": project_id,
         # Free: the synchronized 2D plan and interactive 3D model (and its GLB).
@@ -84,20 +85,20 @@ def render_entitlement(
         },
         # Locked: anything generated with Gemini (wall renders, premium batch).
         "gemini_rendering": {
-            "unlocked": credits > 0,
+            "unlocked": credits_total > 0,
             "description": "Photoreal Gemini renders unlock once your quotation is paid",
         },
         # 1.8 — unlocked by payment, capped, and consumed as it is used.
         "premium_rendering": {
-            "unlocked": credits > 0,
-            "credits_total": credits,
+            "unlocked": credits_total > 0,
+            "credits_total": credits_total,
             "credits_used": used,
-            "credits_remaining": max(0, credits - used),
+            "credits_remaining": remaining,
             "max_per_project": PREMIUM_BATCH_MAX,
             "engine": os.getenv("GEMINI_PREMIUM_MODEL", "gemini-3-pro-image"),
             "description": "High-quality photoreal renders, unlocked once the quotation is paid",
         },
-        "paid": bool(credits > 0),
+        "paid": bool(credits_total > 0),
     }
 
 
@@ -112,27 +113,38 @@ def queue_premium_batch(
 ):
     project = _owned_project(project_id, user, db)
 
-    credits = project.premium_render_credits or 0
-    used = (
-        db.query(Render)
-        .filter(Render.project_id == project_id, Render.tier == "premium")
-        .count()
-    )
-    remaining = max(0, credits - used)
-    if remaining <= 0:
-        raise HTTPException(
-            402,
-            "Premium rendering unlocks once the quotation is paid. "
-            "The free AI visualisation stays available in the meantime.",
-        )
-    if req.count > remaining:
-        raise HTTPException(400, f"Only {remaining} premium render credits remain on this project")
-
     rooms = db.query(Room).filter(Room.project_id == project_id).all()
     if req.rooms:
         rooms = [r for r in rooms if r.id in req.rooms]
     if not rooms:
         raise HTTPException(400, "This project has no rooms to render")
+
+    updated = (
+        db.query(Project)
+        .filter(Project.id == project_id, Project.premium_render_credits >= req.count)
+        .update(
+            {Project.premium_render_credits: Project.premium_render_credits - req.count},
+            synchronize_session=False,
+        )
+    )
+    if updated == 0:
+        db.expire(project, ["premium_render_credits"])
+        remaining = max(0, project.premium_render_credits or 0)
+        used = (
+            db.query(Render)
+            .filter(Render.project_id == project_id, Render.tier == "premium")
+            .count()
+        )
+        if remaining <= 0 and used == 0:
+            raise HTTPException(
+                402,
+                "Premium rendering unlocks once the quotation is paid. "
+                "The free AI visualisation stays available in the meantime.",
+            )
+        raise HTTPException(400, f"Only {remaining} premium render credits remain on this project")
+
+    db.expire(project, ["premium_render_credits"])
+    remaining_after = max(0, project.premium_render_credits or 0)
 
     batch_id = str(uuid.uuid4())
     style = req.style or (rooms[0].style_preference if rooms else "modern")
@@ -171,7 +183,7 @@ def queue_premium_batch(
         "batch_id": batch_id,
         "queued": len(queued),
         "jobs": queued,
-        "credits_remaining_after": remaining - len(queued),
+        "credits_remaining_after": remaining_after,
         "eta_seconds": 15 * len(queued),
     }
 

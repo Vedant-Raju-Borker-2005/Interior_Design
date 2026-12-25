@@ -13,6 +13,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..auth_utils import current_user, optional_user
@@ -309,22 +310,30 @@ def create_lead(
     if req.service_type not in SPECIAL_SERVICE_TYPES:
         raise HTTPException(400, f"Unknown service type '{req.service_type}'")
 
-    lead = ServiceLead(
-        lead_no=next_lead_no(db),
-        service_type=req.service_type,
-        customer_id=user.id if user else None,
-        customer_name=req.customer_name or (user.name if user else None),
-        customer_phone=req.customer_phone or (user.phone if user else None),
-        customer_email=req.customer_email or (user.email if user else None),
-        city=req.city or (user.city if user else None),
-        requirements=req.requirements,
-        project_id=req.project_id,
-        service_value=req.service_value,
-        status="NEW",
-    )
-    recalc_lead_economics(lead, db)
-    db.add(lead)
-    db.flush()
+    lead = None
+    for attempt in range(5):
+        lead = ServiceLead(
+            lead_no=next_lead_no(db, offset=attempt),
+            service_type=req.service_type,
+            customer_id=user.id if user else None,
+            customer_name=req.customer_name or (user.name if user else None),
+            customer_phone=req.customer_phone or (user.phone if user else None),
+            customer_email=req.customer_email or (user.email if user else None),
+            city=req.city or (user.city if user else None),
+            requirements=req.requirements,
+            project_id=req.project_id,
+            service_value=req.service_value,
+            status="NEW",
+        )
+        recalc_lead_economics(lead, db)
+        db.add(lead)
+        try:
+            db.flush()
+            break
+        except IntegrityError:
+            db.rollback()
+            if attempt == 4:
+                raise
     _log(db, lead, "NEW", "Inquiry received", user.id if user else "public")
     db.commit()
     db.refresh(lead)

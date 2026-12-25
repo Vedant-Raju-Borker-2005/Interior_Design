@@ -40,31 +40,39 @@ def normalize_bhk(value: Optional[str]) -> Optional[str]:
 
 
 # ══════════════════════════════════════════════════ readable identifiers ════
-def _next_sequence(db: Session, model, field: str, prefix: str) -> str:
-    """`PREFIX-YYYY-00001`, counting only this year's rows.
+def _next_sequence(db: Session, model, field: str, prefix: str, offset: int = 0) -> str:
+    """`PREFIX-YYYY-00001`, continuing from the highest existing sequence this year.
 
-    Note the scan is per-year and these documents are low-volume; if that ever
-    changes this wants a real sequence table rather than a COUNT.
+    Callers should still guard inserts against `IntegrityError` under concurrent
+    requests and retry with an incremented `offset`.
     """
     year = datetime.datetime.utcnow().year
     like = f"{prefix}-{year}-%"
-    used = db.query(model).filter(getattr(model, field).like(like)).count()
+    col = getattr(model, field)
+    latest = db.query(col).filter(col.like(like)).order_by(col.desc()).first()
+    seq = 0
+    if latest and latest[0]:
+        try:
+            seq = int(str(latest[0]).rsplit("-", 1)[-1])
+        except ValueError:
+            seq = db.query(model).filter(col.like(like)).count()
+    seq += offset
     while True:
-        used += 1
-        candidate = f"{prefix}-{year}-{used:05d}"
-        exists = db.query(model).filter(getattr(model, field) == candidate).first()
+        seq += 1
+        candidate = f"{prefix}-{year}-{seq:05d}"
+        exists = db.query(model).filter(col == candidate).first()
         if not exists:
             return candidate
 
 
-def next_quotation_no(db: Session) -> str:
+def next_quotation_no(db: Session, offset: int = 0) -> str:
     """Feedback 1.4 — every quotation carries a unique, quotable reference."""
-    return _next_sequence(db, Quotation, "quotation_no", "QT")
+    return _next_sequence(db, Quotation, "quotation_no", "QT", offset=offset)
 
 
-def next_lead_no(db: Session) -> str:
+def next_lead_no(db: Session, offset: int = 0) -> str:
     """Feedback 5.3 — special-service leads are tracked by reference too."""
-    return _next_sequence(db, ServiceLead, "lead_no", "SL")
+    return _next_sequence(db, ServiceLead, "lead_no", "SL", offset=offset)
 
 
 # ═══════════════════════════════════════════════════ billing identity ═══════

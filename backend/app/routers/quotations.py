@@ -3,6 +3,7 @@ import datetime
 import os
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import FileResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -105,46 +106,55 @@ def generate_quotation(
 
     # Feedback 1.3 — freeze the billing identity as invoiced.
     billing = billing_snapshot_for(user)
-    # Feedback 1.4 — a unique, quotable reference.
-    quotation_no = next_quotation_no(db)
-
-    # Generate PDF
+    # Feedback 1.4 — a unique, quotable reference (retry on concurrent collision).
     quot_id = str(uuid.uuid4())
-    pdf_path = generate_quotation_pdf(
-        quotation_id=quot_id,
-        project=project,
-        user=user,
-        line_items=line_items,
-        subtotal=subtotal,
-        gst=gst,
-        total=total,
-        valid_until=valid_until,
-        quotation_no=quotation_no,
-        billing=billing,
-        discount=breakdown,
-    )
+    quotation = None
+    for attempt in range(5):
+        quotation_no = next_quotation_no(db, offset=attempt)
+        pdf_path = generate_quotation_pdf(
+            quotation_id=quot_id,
+            project=project,
+            user=user,
+            line_items=line_items,
+            subtotal=subtotal,
+            gst=gst,
+            total=total,
+            valid_until=valid_until,
+            quotation_no=quotation_no,
+            billing=billing,
+            discount=breakdown,
+        )
+        pdf_url = f"{BACKEND_URL}/static/assets/{os.path.basename(pdf_path)}"
 
-    pdf_url = f"{BACKEND_URL}/static/assets/{os.path.basename(pdf_path)}"
-
-    # Save to DB
-    quotation = Quotation(
-        id=quot_id,
-        project_id=project.id,
-        quotation_no=quotation_no,
-        subtotal=subtotal,
-        gst=gst,
-        total=total,
-        pdf_url=pdf_url,
-        valid_until=valid_until,
-        status="generated",
-        line_items=line_items,
-        gst_number=billing.get("gst_number"),
-        billing_snapshot=billing,
-        original_total=breakdown["original_total"],
-        discount_amount=breakdown["discount_amount"],
-    )
-    db.add(quotation)
-    db.commit()
+        quotation = Quotation(
+            id=quot_id,
+            project_id=project.id,
+            quotation_no=quotation_no,
+            subtotal=subtotal,
+            gst=gst,
+            total=total,
+            pdf_url=pdf_url,
+            valid_until=valid_until,
+            status="generated",
+            line_items=line_items,
+            gst_number=billing.get("gst_number"),
+            billing_snapshot=billing,
+            original_total=breakdown["original_total"],
+            discount_amount=breakdown["discount_amount"],
+        )
+        db.add(quotation)
+        try:
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+            if os.path.exists(pdf_path):
+                try:
+                    os.remove(pdf_path)
+                except OSError:
+                    pass
+            if attempt == 4:
+                raise
 
     # Feedback 3.x — Atomically reserve stock for quoted components
     from ..services.inventory_service import reserve_quotation_inventory
