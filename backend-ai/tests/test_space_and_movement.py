@@ -210,3 +210,34 @@ def test_top_wall_door_swing_box_points_into_room():
     blocker = _obj("sofa", "sofa", (1.5, 3.6), (1.8, 0.8, 0.85))
     faults = validate(Scene(rooms=[room], openings=[door], objects=[blocker]))
     assert any(v.kind == "door_blocked" for v in faults)
+
+
+def test_incremental_scorer_matches_full_recompute():
+    import random
+    from ids.solver import HARD_PENALTY, Item, Placement, RoomContext, _RoomScorer, hard_violations, soft_cost
+
+    room = Room("r1", "Bedroom", (0.0, 0.0, 4.0, 3.5))
+    door = Opening("d1", "r1", (0.0, 0.5), (0.0, 1.4), True)
+    win = Opening("w1", "r1", (1.5, 3.5), (2.8, 3.5), False)
+    objs = [
+        _obj("bed", "bed", (2.0, 1.5), (1.6, 2.0, 0.9)),
+        _obj("ns1", "nightstand", (1.0, 1.0), (0.45, 0.45, 0.55)),
+        _obj("ns2", "nightstand", (3.0, 1.0), (0.45, 0.45, 0.55)),
+        _obj("wr", "wardrobe", (3.5, 2.5), (1.2, 0.6, 2.1)),
+    ]
+    items = {o.object_id: Item.from_object(o) for o in objs}
+    place = {o.object_id: Placement(o.position["x"], o.position["y"], o.position["z"], 0.0) for o in objs}
+    ctx = RoomContext(room, [door, win])
+    scorer = _RoomScorer(items, place, ctx)
+    solver = SpatialSolver(iterations=10)
+    rng = random.Random(42)
+    keys = list(items)
+    for _ in range(30):
+        k = rng.choice(keys)
+        new_p = solver._perturb(scorer.place[k], items[k], ctx, rng)
+        move = scorer.evaluate_move(k, new_p)
+        trial = dict(scorer.place)
+        trial[k] = new_p
+        expected = hard_violations(items, trial, ctx) * HARD_PENALTY + soft_cost(items, trial, ctx)
+        assert move[0] == pytest.approx(expected, abs=1e-7)
+        scorer.apply_move(k, new_p, *move)

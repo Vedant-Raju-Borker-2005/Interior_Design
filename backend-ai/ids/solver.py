@@ -293,7 +293,8 @@ def hard_violations(items: dict[str, Item], place: dict[str, Placement],
 
 
 def soft_cost(items: dict[str, Item], place: dict[str, Placement],
-              ctx: RoomContext) -> float:
+              ctx: RoomContext,
+              by_cat: dict[str, list[str]] | None = None) -> float:
     """Lower is better. Purely aesthetic/ergonomic — no feasibility here."""
     cost = 0.0
     boxes = {k: place[k].box(items[k]) for k in place}
@@ -331,9 +332,10 @@ def soft_cost(items: dict[str, Item], place: dict[str, Placement],
                 cost += W_LANDING * landing.overlap(b)
 
     # functional adjacency
-    by_cat: dict[str, list[str]] = {}
-    for k, it in items.items():
-        by_cat.setdefault(it.category, []).append(k)
+    if by_cat is None:
+        by_cat = {}
+        for k, it in items.items():
+            by_cat.setdefault(it.category, []).append(k)
     for k, it in items.items():
         for want in it.rule.against:
             partners = by_cat.get(want, [])
@@ -393,6 +395,214 @@ def soft_cost(items: dict[str, Item], place: dict[str, Placement],
     my = sum(b.cy * b.area for b in boxes.values()) / tot
     cost += 0.8 * math.hypot(mx - ctx.inner.cx, my - ctx.inner.cy)
     return cost
+
+
+class _RoomScorer:
+    """Incremental O(n) evaluator for single-item annealing moves."""
+
+    def __init__(self, items: dict[str, Item], place: dict[str, Placement],
+                 ctx: RoomContext):
+        self.items = items
+        self.place = dict(place)
+        self.ctx = ctx
+        self.keys = list(items)
+        self.boxes = {k: place[k].box(items[k]) for k in self.keys}
+        self.cbs = {k: place[k].clearance_box(items[k]) for k in self.keys}
+        self.on_floor = {k: occupies_floor(items[k].category, items[k].height)
+                         for k in self.keys}
+
+        self.by_cat: dict[str, list[str]] = {}
+        for k, it in items.items():
+            self.by_cat.setdefault(it.category, []).append(k)
+
+        self.rev_against: dict[str, list[str]] = {}
+        for k, it in items.items():
+            for want in it.rule.against:
+                self.rev_against.setdefault(want, []).append(k)
+
+        self.mirror_groups: list[tuple[list[str], list[str], set[str]]] = []
+        for cat, ks in self.by_cat.items():
+            rule = rule_for(cat)
+            if not rule.flanks or len(ks) != 2:
+                continue
+            for want in rule.against:
+                partners = self.by_cat.get(want, [])
+                if partners:
+                    self.mirror_groups.append((ks, partners, set(ks) | set(partners)))
+
+        self.tot_area = sum(b.area for b in self.boxes.values())
+        self.sum_cx = sum(b.cx * b.area for b in self.boxes.values())
+        self.sum_cy = sum(b.cy * b.area for b in self.boxes.values())
+
+        self.hard = hard_violations(items, self.place, ctx)
+        self.soft = soft_cost(items, self.place, ctx, by_cat=self.by_cat)
+        self.score = self.hard * HARD_PENALTY + self.soft
+
+    def _unary_hard(self, k: str, b: Box) -> float:
+        it = self.items[k]
+        bad = 0.0
+        if not self.ctx.inner.contains(b, tol=0.01):
+            dx = max(0.0, self.ctx.inner.x0 - b.x0) + max(0.0, b.x1 - self.ctx.inner.x1)
+            dy = max(0.0, self.ctx.inner.y0 - b.y0) + max(0.0, b.y1 - self.ctx.inner.y1)
+            bad += 4.0 * (dx + dy)
+        if not self.on_floor[k]:
+            return bad
+        for ng in self.ctx.no_go:
+            bad += 6.0 * ng.overlap(b)
+        if it.height > WINDOW_CLEAR_HEIGHT:
+            for wz in self.ctx.window_zones:
+                bad += 3.0 * wz.overlap(b)
+        return bad
+
+    def _unary_soft(self, k: str, p: Placement, b: Box, cb: Box) -> float:
+        it = self.items[k]
+        r = it.rule
+        cost = 0.0
+        if r.anchor == "wall" or r.anchor == "counter":
+            cost += 2.2 * max(0.0, self.ctx.wall_distance(b))
+            if r.faces_room:
+                cost += W_BACK_TO_WALL * max(0.0, _back_gap(b, p.yaw, self.ctx))
+        elif r.anchor == "corner":
+            cost += 1.1 * self.ctx.corner_distance(b)
+        elif r.anchor == "centre":
+            cost += 0.9 * math.hypot(b.cx - self.ctx.inner.cx, b.cy - self.ctx.inner.cy)
+        if cb.area > 0:
+            cost += 1.5 * max(0.0, cb.area - self.ctx.inner.overlap(cb))
+        if self.on_floor[k]:
+            for path in self.ctx.paths:
+                cost += 3.0 * path.overlap(b)
+            for landing in self.ctx.landings:
+                cost += W_LANDING * landing.overlap(b)
+        if r.keeps_window_clear:
+            for wz in self.ctx.window_zones:
+                cost += W_WINDOW_CLEAR * wz.overlap(b)
+        return cost
+
+    def _adj_term(self, k: str, want: str, boxes: dict[str, Box],
+                  place: dict[str, Placement]) -> float:
+        partners = self.by_cat.get(want, [])
+        if not partners:
+            return 0.0
+        it = self.items[k]
+        bk = boxes[k]
+        if it.rule.flanks:
+            p = min(partners, key=lambda q: math.hypot(bk.cx - boxes[q].cx,
+                                                       bk.cy - boxes[q].cy))
+            pb, pit, yaw = boxes[p], self.items[p], place[p].yaw
+            fx, fy = _facing(yaw)
+            lx, ly = -fy, fx
+            dx, dy = bk.cx - pb.cx, bk.cy - pb.cy
+            sideways = dx * lx + dy * ly
+            along = dx * fx + dy * fy
+            want_side = (pit.width + it.width) / 2 + it.rule.gap
+            want_along = -(pit.depth - it.depth) / 2
+            return W_FLANK * (abs(abs(sideways) - want_side) + abs(along - want_along))
+        best = min(math.hypot(bk.cx - boxes[p].cx, bk.cy - boxes[p].cy) for p in partners)
+        return 1.6 * abs(best - _target_gap(it, self.items, want))
+
+    def _mirror_term(self, ks: list[str], partners: list[str],
+                     boxes: dict[str, Box], place: dict[str, Placement]) -> float:
+        cost = 0.0
+        for q in partners:
+            fx, fy = _facing(place[q].yaw)
+            if abs(fx) > abs(fy):
+                cost += W_ANCHOR_CENTRE * abs(boxes[q].cy - self.ctx.inner.cy)
+            else:
+                cost += W_ANCHOR_CENTRE * abs(boxes[q].cx - self.ctx.inner.cx)
+        a, b = boxes[ks[0]], boxes[ks[1]]
+        p = min(partners, key=lambda q: abs(boxes[q].cx - a.cx) + abs(boxes[q].cy - a.cy))
+        pb = boxes[p]
+        cost += W_FLANK_MIRROR * abs((a.cx - pb.cx) + (b.cx - pb.cx))
+        cost += W_FLANK_MIRROR * abs((a.cy - pb.cy) + (b.cy - pb.cy))
+        return cost
+
+    def _balance(self, tot_area: float, sum_cx: float, sum_cy: float) -> float:
+        tot = tot_area or 1.0
+        return 0.8 * math.hypot(sum_cx / tot - self.ctx.inner.cx,
+                                sum_cy / tot - self.ctx.inner.cy)
+
+    def evaluate_move(self, k: str, new_p: Placement):
+        old_p = self.place[k]
+        old_b = self.boxes[k]
+        old_cb = self.cbs[k]
+        it = self.items[k]
+        new_b = new_p.box(it)
+        new_cb = new_p.clearance_box(it)
+
+        # Hard delta
+        dh = self._unary_hard(k, new_b) - self._unary_hard(k, old_b)
+        for j in self.keys:
+            if j == k:
+                continue
+            oj = self.items[j]
+            if collide(it.category, it.height, oj.category, oj.height):
+                bj = self.boxes[j]
+                dh += 5.0 * (new_b.overlap(bj) - old_b.overlap(bj))
+
+        # Soft delta
+        ds = self._unary_soft(k, new_p, new_b, new_cb) - self._unary_soft(k, old_p, old_b, old_cb)
+
+        old_cb_pos = old_cb.area > 0
+        new_cb_pos = new_cb.area > 0
+        k_on_floor = self.on_floor[k]
+        for j in self.keys:
+            if j == k:
+                continue
+            if self.on_floor[j]:
+                bj = self.boxes[j]
+                if new_cb_pos:
+                    ds += 3.0 * new_cb.overlap(bj)
+                if old_cb_pos:
+                    ds -= 3.0 * old_cb.overlap(bj)
+            if k_on_floor and self.cbs[j].area > 0:
+                cbj = self.cbs[j]
+                ds += 3.0 * (cbj.overlap(new_b) - cbj.overlap(old_b))
+
+        # Temporarily swap k in boxes/place for adjacency & mirror evaluation
+        self.place[k] = new_p
+        self.boxes[k] = new_b
+
+        adj_pairs: set[tuple[str, str]] = {(k, want) for want in it.rule.against}
+        for j in self.rev_against.get(it.category, ()):
+            adj_pairs.add((j, it.category))
+
+        new_adj = sum(self._adj_term(ak, want, self.boxes, self.place)
+                      for ak, want in adj_pairs)
+        new_mir = sum(self._mirror_term(ks, partners, self.boxes, self.place)
+                      for ks, partners, members in self.mirror_groups if k in members)
+
+        self.place[k] = old_p
+        self.boxes[k] = old_b
+
+        old_adj = sum(self._adj_term(ak, want, self.boxes, self.place)
+                      for ak, want in adj_pairs)
+        old_mir = sum(self._mirror_term(ks, partners, self.boxes, self.place)
+                      for ks, partners, members in self.mirror_groups if k in members)
+
+        ds += (new_adj - old_adj) + (new_mir - old_mir)
+
+        new_tot = self.tot_area - old_b.area + new_b.area
+        new_cx = self.sum_cx - old_b.cx * old_b.area + new_b.cx * new_b.area
+        new_cy = self.sum_cy - old_b.cy * old_b.area + new_b.cy * new_b.area
+        ds += self._balance(new_tot, new_cx, new_cy) - self._balance(self.tot_area, self.sum_cx, self.sum_cy)
+
+        new_hard = max(0.0, self.hard + dh)
+        new_soft = self.soft + ds
+        new_score = new_hard * HARD_PENALTY + new_soft
+        return new_score, new_hard, new_soft, new_b, new_cb, new_tot, new_cx, new_cy
+
+    def apply_move(self, k: str, new_p: Placement, new_score: float,
+                   new_hard: float, new_soft: float, new_b: Box,
+                   new_cb: Box, new_tot: float, new_cx: float, new_cy: float) -> None:
+        self.place[k] = new_p
+        self.boxes[k] = new_b
+        self.cbs[k] = new_cb
+        self.hard = new_hard
+        self.soft = new_soft
+        self.score = new_score
+        self.tot_area = new_tot
+        self.sum_cx = new_cx
+        self.sum_cy = new_cy
 
 
 def _tidy_pairs(items: dict[str, Item], place: dict[str, Placement], ctx: RoomContext,
@@ -663,26 +873,25 @@ class SpatialSolver:
             return {}, SolveReport(room.room_id, self.backend.name, 0, True, 0, 0.0, 0, False)
 
         place = self.backend.seed(items, ctx, rng)
-        seed_hard = hard_violations(items, place, ctx)
-        seed_soft = soft_cost(items, place, ctx)
+        scorer = _RoomScorer(items, place, ctx)
+        seed_hard = scorer.hard
+        seed_soft = scorer.soft
         best = dict(place)
-        best_score = seed_hard * HARD_PENALTY + seed_soft
-        cur, cur_score = dict(place), best_score
+        best_score = scorer.score
         accepted = 0
 
         keys = list(items)
         for step in range(self.iterations):
             t = self.t0 * (self.t1 / self.t0) ** (step / max(1, self.iterations - 1))
             k = rng.choice(keys)
-            trial = dict(cur)
-            trial[k] = self._perturb(cur[k], items[k], ctx, rng)
-            score = (hard_violations(items, trial, ctx) * HARD_PENALTY
-                     + soft_cost(items, trial, ctx))
-            if score < cur_score or rng.random() < math.exp((cur_score - score) / t):
-                cur, cur_score = trial, score
+            new_p = self._perturb(scorer.place[k], items[k], ctx, rng)
+            move = scorer.evaluate_move(k, new_p)
+            score = move[0]
+            if score < scorer.score or rng.random() < math.exp((scorer.score - score) / t):
+                scorer.apply_move(k, new_p, *move)
                 accepted += 1
                 if score < best_score:
-                    best, best_score = dict(trial), score
+                    best, best_score = dict(scorer.place), score
 
         # Annealing moves one piece at a time, so it cannot discover an
         # arrangement that needs the bed and both tables to move together.
@@ -692,19 +901,15 @@ class SpatialSolver:
             movable = [k for k in items if k not in fixed]
             if not movable:
                 return start
-            state = dict(start)
-            state_score = (hard_violations(items, state, ctx) * HARD_PENALTY
-                           + soft_cost(items, state, ctx))
+            local_scorer = _RoomScorer(items, start, ctx)
             local = random.Random(self.seed_value ^ 0x5EED)
             for step in range(max(200, self.iterations // 2)):
                 k = local.choice(movable)
-                trial = dict(state)
-                trial[k] = self._perturb(state[k], items[k], ctx, local)
-                trial_score = (hard_violations(items, trial, ctx) * HARD_PENALTY
-                               + soft_cost(items, trial, ctx))
-                if trial_score < state_score:
-                    state, state_score = trial, trial_score
-            return state
+                new_p = self._perturb(local_scorer.place[k], items[k], ctx, local)
+                move = local_scorer.evaluate_move(k, new_p)
+                if move[0] < local_scorer.score:
+                    local_scorer.apply_move(k, new_p, *move)
+            return local_scorer.place
 
         best, best_score = _tidy_pairs(items, best, ctx, best_score, settle)
 
