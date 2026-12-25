@@ -128,17 +128,12 @@ class Catalog:
 
     def resolve_tier(self, budget: str, quality: str) -> str:
         """Resolve budget and quality into the operational tier (Budget, Standard, Premium)."""
-        if budget in ("₹3L–₹5L",) or quality == "Budget":
-            if budget == "₹20L+":
-                return "Premium"
-            if budget in ("₹12L–₹20L",) and quality != "Budget":
-                return "Premium"
-            if budget == "₹8L–₹12L" and quality == "Standard":
-                return "Standard"
-            return "Budget"
-        if budget in ("₹20L+",) or (budget == "₹12L–₹20L" and quality == "Premium"):
-            return "Premium"
-        return "Standard"
+        b_idx = self.budgets.index(budget) if budget in self.budgets else 2
+        q_idx = self.qualities.index(quality) if quality in self.qualities else 1
+        b = b_idx / max(1, len(self.budgets) - 1)
+        q = q_idx / max(1, len(self.qualities) - 1)
+        score = 0.45 * b + 0.55 * q
+        return "Budget" if score < 0.33 else "Standard" if score < 0.68 else "Premium"
 
     def assign_palette(self, colors: Sequence[str], style: str) -> Palette:
         """Validate colors and style; choose dominant light neutral and accent."""
