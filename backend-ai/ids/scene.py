@@ -14,6 +14,10 @@ def yaw_footprint(width: float, depth: float, yaw: float) -> tuple[float, float]
     return float(width), float(depth)
 
 
+WALL_MARGIN = 0.04
+WINDOW_CLEAR_HEIGHT = 1.1
+
+
 @dataclass(frozen=True)
 class Box:
     """Axis-aligned 2D bounding box."""
@@ -93,6 +97,10 @@ def front_strip(box: Box, yaw: float, depth: float) -> Box:
     return Box(box.x0, box.y1, box.x1, box.y1 + depth)
 
 
+WALL_MARGIN = 0.04
+WINDOW_CLEAR_HEIGHT = 1.1
+
+
 @dataclass
 class Room:
     room_id: str
@@ -112,6 +120,10 @@ class Room:
         return cls(d["room_id"], d["label"], tuple(float(v) for v in d["rect"]))
 
 
+WALL_MARGIN = 0.04
+WINDOW_CLEAR_HEIGHT = 1.1
+
+
 @dataclass
 class Opening:
     opening_id: str
@@ -129,7 +141,7 @@ class Opening:
     def width(self) -> float:
         return float(math.hypot(self.p1[0] - self.p0[0], self.p1[1] - self.p0[1]))
 
-    def swing_box(self) -> Box | None:
+    def swing_box(self, room_box: Box | None = None) -> Box | None:
         """Clearance swing box for doors, unblocked by furniture."""
         if not self.is_door:
             return None
@@ -141,6 +153,8 @@ class Opening:
         # Normal pointing into room
         nx, ny = -dy / length, dx / length
         cx, cy = self.centre
+        if room_box is not None and nx * (room_box.cx - cx) + ny * (room_box.cy - cy) < 0:
+            nx, ny = -nx, -ny
         scx = cx + nx * (w / 2.0)
         scy = cy + ny * (w / 2.0)
         return Box.centred(scx, scy, w, w)
@@ -165,6 +179,10 @@ class Opening:
             bool(d["is_door"]),
             d.get("swing_dir", "in"),
         )
+
+
+WALL_MARGIN = 0.04
+WINDOW_CLEAR_HEIGHT = 1.1
 
 
 @dataclass
@@ -207,6 +225,10 @@ class SceneObject:
             dimensions=dict(d["dimensions"]),
             asset_url=d.get("asset_url", ""),
         )
+
+
+WALL_MARGIN = 0.04
+WINDOW_CLEAR_HEIGHT = 1.1
 
 
 @dataclass(frozen=True)
@@ -270,7 +292,7 @@ def validate(scene: Scene) -> list[Violation]:
 
     violations: list[Violation] = []
     for room in scene.rooms:
-        inner = room.box.inflate(-0.04)
+        inner = room.box.inflate(-WALL_MARGIN)
         objs = scene.objects_in(room.room_id)
         openings = scene.openings_in(room.room_id)
         doors = [op for op in openings if op.is_door]
@@ -303,7 +325,7 @@ def validate(scene: Scene) -> list[Violation]:
 
         # 3. Door swing clearance
         for d in doors:
-            sb = d.swing_box()
+            sb = d.swing_box(room.box)
             if not sb:
                 continue
             for o in objs:
@@ -319,7 +341,7 @@ def validate(scene: Scene) -> list[Violation]:
         for w in windows:
             w_box = Box.centred(w.centre[0], w.centre[1], max(w.width, 0.4), 0.30)
             for o in objs:
-                if o.dimensions.get("height", 0.0) > 1.1:
+                if o.dimensions.get("height", 0.0) > WINDOW_CLEAR_HEIGHT:
                     ov = w_box.overlap(o.footprint())
                     if ov > 0.03:
                         violations.append(

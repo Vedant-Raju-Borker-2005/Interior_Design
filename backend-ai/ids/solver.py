@@ -27,8 +27,8 @@ import zlib
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Protocol, Sequence
 
-from .scene import (Box, Opening, Room, Scene, SceneObject, front_strip,
-                    yaw_footprint)
+from .scene import (WALL_MARGIN, WINDOW_CLEAR_HEIGHT, Box, Opening, Room,
+                    Scene, SceneObject, front_strip, yaw_footprint)
 
 YAWS = (0.0, 90.0, 180.0, 270.0)
 
@@ -209,12 +209,12 @@ class RoomContext:
     """Everything the cost function needs about one room, precomputed once."""
 
     def __init__(self, room: Room, openings: Sequence[Opening],
-                 wall_margin: float = 0.05):
+                 wall_margin: float = WALL_MARGIN):
         self.room = room
         self.inner = room.box.inflate(-wall_margin)
         self.doors = [o for o in openings if o.is_door]
         self.windows = [o for o in openings if not o.is_door]
-        self.no_go = [b for b in (o.swing_box() for o in self.doors) if b]
+        self.no_go = [b for b in (o.swing_box(room.box) for o in self.doors) if b]
         # a corridor from each door to the room centre must stay walkable
         self.paths: list[Box] = []
         for d in self.doors:
@@ -277,7 +277,7 @@ def hard_violations(items: dict[str, Item], place: dict[str, Placement],
             continue
         for ng in ctx.no_go:
             bad += 6.0 * ng.overlap(b)
-        if items[k].height > 1.0:
+        if items[k].height > WINDOW_CLEAR_HEIGHT:
             for wz in ctx.window_zones:
                 bad += 3.0 * wz.overlap(b)
 
@@ -645,7 +645,7 @@ class SpatialSolver:
 
     def __init__(self, backend: Backend | None = None, *, seed: int = 0,
                  iterations: int = 4000, t0: float = 2.2, t1: float = 0.02,
-                 wall_margin: float = 0.05):
+                 wall_margin: float = WALL_MARGIN):
         self.backend = backend or default_backend()
         self.seed_value = seed
         self.iterations = iterations
@@ -711,10 +711,30 @@ class SpatialSolver:
         final_hard = hard_violations(items, best, ctx)
         if final_hard > seed_hard + 1e-9:          # never ship a worse layout
             best, final_hard = place, seed_hard
+
+        from .walk import Piece, walk_report
+        pieces = []
+        for k, p in best.items():
+            it = items[k]
+            b = p.box(it)
+            strip = front_strip(b, p.yaw, it.rule.clearance)
+            wanted = needs_access(it.category) and strip.area > 0
+            pieces.append(Piece(
+                k, (b.x0, b.y0, b.x1, b.y1),
+                blocks_floor=occupies_floor(it.category, it.height),
+                access=(strip.x0, strip.y0, strip.x1, strip.y1) if wanted else None,
+            ))
+        walk = walk_report(
+            (ctx.inner.x0, ctx.inner.y0, ctx.inner.x1, ctx.inner.y1),
+            pieces,
+            [(d.opening_id, *d.centre) for d in ctx.doors],
+        )
+        is_feasible = (final_hard <= 1e-6) and walk.walkable
+
         report = SolveReport(
             room.room_id, self.backend.name, len(items),
-            feasible=final_hard <= 1e-6,
-            hard_violations=int(final_hard > 1e-6),
+            feasible=is_feasible,
+            hard_violations=int(not is_feasible),
             soft_cost=soft_cost(items, best, ctx),
             annealing_accepted=accepted,
             improved=best_score < seed_hard * HARD_PENALTY + seed_soft - 1e-9,

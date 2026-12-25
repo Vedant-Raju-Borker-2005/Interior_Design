@@ -243,7 +243,7 @@ def _plot_rooms(result, path: Path):
         for op in scene.openings_in(room.room_id):
             ax.plot([op.p0[0], op.p1[0]], [op.p0[1], op.p1[1]], lw=4,
                     color="#c2410c" if op.is_door else "#2563eb")
-            sb = op.swing_box()
+            sb = op.swing_box(room.box)
             if sb:
                 ax.add_patch(Rectangle((sb.x0, sb.y0), sb.w, sb.d,
                                        fc="#c2410c", alpha=.10))

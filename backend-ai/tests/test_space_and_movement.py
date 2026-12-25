@@ -199,3 +199,14 @@ def test_the_solver_leaves_a_lane_through_a_small_kitchen():
 ])
 def test_a_mounted_piece_ships_at_its_mounted_height(category, mount):
     assert rule_for(category).mount == pytest.approx(mount)
+
+
+def test_top_wall_door_swing_box_points_into_room():
+    room = Room("r1", "Living Room", (0.0, 0.0, 4.0, 4.0))
+    door = Opening("d1", "r1", (1.0, 4.0), (2.0, 4.0), True)
+    sb = door.swing_box(room.box)
+    assert sb is not None
+    assert room.box.contains(sb)
+    blocker = _obj("sofa", "sofa", (1.5, 3.6), (1.8, 0.8, 0.85))
+    faults = validate(Scene(rooms=[room], openings=[door], objects=[blocker]))
+    assert any(v.kind == "door_blocked" for v in faults)
