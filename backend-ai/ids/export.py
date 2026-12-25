@@ -30,7 +30,7 @@ def assemble_html(
         "model": model,
         "defaults": defaults or {},
     }
-    json_blob = json.dumps(app_data, separators=(",", ":"))
+    json_blob = json.dumps(app_data, separators=(",", ":")).replace("</", "<\\/")
 
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -99,7 +99,8 @@ def assemble_html(
     document.getElementById("brief-line").innerText = `${{defs.bhk || "2 BHK"}} · ${{defs.style || "Modern"}} · ${{defs.city || "Mumbai"}}`;
 
     // Locate active variant scene
-    const varKey = `${{defs.bhk || "2 BHK"}}|${{defs.quality || "Standard"}}`;
+    const activeTier = defs.tier || defs.quality || "Standard";
+    const varKey = `${{defs.bhk || "2 BHK"}}|${{activeTier}}`;
     let activeVariant = DATA.variants[varKey] || Object.values(DATA.variants)[0];
     const sceneData = activeVariant ? activeVariant.scene : {{ rooms: [], objects: [] }};
 
@@ -150,7 +151,7 @@ def assemble_html(
     }}
 
     const activeCats = (sceneData.objects || []).map(o => o.category);
-    const est = evalPrice(DATA.model.price, activeCats, parseInt(defs.bhk) || 2, defs.style || "Modern", defs.quality || "Standard", defs.city || "Mumbai");
+    const est = evalPrice(DATA.model.price, activeCats, parseInt(defs.bhk) || 2, defs.style || "Modern", activeTier, defs.city || "Mumbai");
     document.getElementById("price-display").innerText = "₹" + Math.round(est).toLocaleString("en-IN");
 
     // Three.js 3D Viewport Setup
@@ -197,8 +198,8 @@ def assemble_html(
       const h = o.dimensions.height || 0.8;
       const geom = new THREE.BoxGeometry(w, h, d);
       const mesh = new THREE.Mesh(geom, furnMat);
-      mesh.position.set(o.position.x, h/2, o.position.z);
-      mesh.rotation.y = (o.rotation.yaw || 0) * (Math.PI / 180);
+      mesh.position.set(o.position.x, (o.position.y || 0) + h/2, o.position.z);
+      mesh.rotation.y = Math.PI - ((o.rotation.yaw || 0) * (Math.PI / 180));
       mesh.castShadow = true;
       scene.add(mesh);
     }});

@@ -178,3 +178,27 @@ def test_exported_bundle_is_json_safe(pipeline):
     blob = json.dumps(pipeline.bundle.export())
     assert "</script" not in blob.lower()
     assert json.loads(blob)["meta"]["embedding_dim"] == 24
+
+
+def test_assemble_html_tier_y_yaw_and_script_escape(pipeline, tmp_path):
+    from ids.export import assemble_html
+
+    res = pipeline.design(Brief(
+        bhk="2 BHK", budget="₹8L–₹12L", quality="Premium",
+        property_name="Test </script> Home",
+    ), solve=False)
+    out = assemble_html(
+        tmp_path / "viewer.html",
+        pipeline.catalog,
+        pipeline._variants_with(res),
+        {"maps": {}},
+        pipeline.bundle.export(),
+        defaults={"bhk": "2 BHK", "quality": "Premium", "tier": res.tier,
+                  "style": "Modern", "city": "Mumbai", "property": "Test </script> Home"},
+    )
+    html = out.read_text(encoding="utf-8")
+    assert "</script> Home" not in html
+    assert "<\\/script> Home" in html
+    assert "defs.tier || defs.quality" in html
+    assert "(o.position.y || 0) + h/2" in html
+    assert "Math.PI - ((o.rotation.yaw || 0)" in html

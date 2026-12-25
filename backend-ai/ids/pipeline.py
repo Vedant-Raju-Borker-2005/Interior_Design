@@ -145,7 +145,7 @@ class DesignPipeline:
             out_path=out_path, catalog=self.catalog,
             variants=self._variants_with(result),
             textures=textures, model=self.bundle.export(),
-            viewer_js=viewer_js, defaults=_defaults_from(result.brief))
+            viewer_js=viewer_js, defaults=_defaults_from(result.brief, result.tier))
 
     def _variants_with(self, result: DesignResult) -> dict[str, Any]:
         """Replace the cached layout for this brief with the solved one, leave
@@ -171,9 +171,12 @@ class DesignPipeline:
         return out
 
 
-def _defaults_from(brief: Brief) -> dict[str, Any]:
-    return {"city": brief.city, "bhk": brief.bhk, "scope": brief.scope,
-            "budget": brief.budget, "quality": brief.quality,
-            "timeline": brief.timeline, "style": brief.style,
-            "wood": brief.wood, "fabric": brief.fabric,
-            "colors": list(brief.colors), "property": brief.property_name}
+def _defaults_from(brief: Brief, tier: str | None = None) -> dict[str, Any]:
+    out = {"city": brief.city, "bhk": brief.bhk, "scope": brief.scope,
+           "budget": brief.budget, "quality": brief.quality,
+           "timeline": brief.timeline, "style": brief.style,
+           "wood": brief.wood, "fabric": brief.fabric,
+           "colors": list(brief.colors), "property": brief.property_name}
+    if tier is not None:
+        out["tier"] = tier
+    return out
